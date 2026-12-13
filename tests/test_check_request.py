@@ -1,6 +1,7 @@
 """Offline checks for scripts/check_request.py (no network; wheelgap is a stand-in script)."""
 
 import datetime as dt
+import hashlib
 import json
 import sys
 import textwrap
@@ -490,10 +491,129 @@ def bot_answer(cid, body, checked="2026-12-07", gaps=None):
     return {"id": cid, "user": {"login": cr.BOT}, "body": cr.MARKER + "\n" + cr.ANSWERED + "\n" + state + "\n\nx"}
 
 
+def edit_request(tmp_path, monkeypatch, body, *, other=False, previous=None, saved=None):
+    """An edit through all three steps, followed by Monday's list."""
+    original = form(repo="a/b")
+    issue = {"number": 1, "user": {"login": "someone"}, "body": body,
+             "state": "open", "labels": [{"name": cr.LABEL}]}
+    path = f"repos/{cr.REPO}/issues"
+    old = dict(saved or bot_answer(11, original), issue_url=f"https://api.github.com/{path}/1")
+    old.setdefault("created_at", cr._iso(dt.datetime.now(dt.UTC)))
+    routes = {path: [issue, {"number": 2}] if other else [issue],
+              f"{path}/1/comments": [old], f"{path}/comments/11": old, f"{path}/1": issue,
+              f"{path}/2/comments": [answer(cr.ANSWERED)]}
+    calls, runs = [], []
+    fake_api(monkeypatch, routes, calls)
+    monkeypatch.setattr(cr, "run_wheelgap", lambda p, cmd: runs.append(p) or (1, TABLE, ""))
+    event, gate, out = (tmp_path / name for name in ("event.json", "gate.json", "out.json"))
+    event.write_text(json.dumps({"action": "edited", "issue": issue,
+                                 "changes": {"body": {"from": previous or original}}}))
+    cr.gate(str(event), str(gate))
+    monkeypatch.delenv("GH_TOKEN")
+    cr.check(str(event), str(gate), str(out))
+    monkeypatch.setenv("GH_TOKEN", "x")
+    monkeypatch.setenv("ISSUE_NUMBER", "1")
+    cr.reply(str(out))
+    writes = [(m, p, d) for m, p, d in calls if m != "GET"]
+    for method, url, data in writes:
+        if method == "PATCH" and url == f"{path}/comments/11":
+            old.update(data)
+    cr.recheck_list(str(out))
+    return runs, writes, json.loads(out.read_text())
+
+
+@pytest.mark.parametrize("change", [{"python": "3.14"}, {"targets": "win-arm64"}])
+def test_edit_updates_the_same_answer_and_keeps_it_in_the_weekly_queue(tmp_path, monkeypatch, change):
+    body = form(repo="a/b", **change)
+    runs, writes, queue = edit_request(tmp_path, monkeypatch, body)
+    assert runs == [cr.plan(cr.parse_form(body))]
+    [(method, path, data)] = writes
+    assert (method, path) == ("PATCH", f"repos/{cr.REPO}/issues/comments/11")
+    assert cr.describe(runs[0]) in data["body"]
+    [item] = queue
+    assert item["comment_id"] == 11 and item["state"]["body"] == cr.body_hash(body)
+
+
+def test_edit_to_blocked_alone_does_nothing_and_keeps_the_weekly_check(tmp_path, monkeypatch):
+    runs, writes, queue = edit_request(tmp_path, monkeypatch, form(repo="a/b", blocked="a typo"))
+    assert not runs and not writes
+    assert [item["comment_id"] for item in queue] == [11]
+
+
+def test_edit_still_counts_an_answer_on_another_request(tmp_path, monkeypatch):
+    runs, writes, queue = edit_request(tmp_path, monkeypatch, form(repo="a/b", python="3.14"), other=True)
+    assert not runs and not queue
+    assert len(writes) == 1 and cr.LIMITED in writes[0][2]["body"]
+
+
+def test_edit_back_to_the_answered_inputs_needs_no_new_check(tmp_path, monkeypatch):
+    runs, writes, queue = edit_request(tmp_path, monkeypatch, form(repo="a/b"),
+                                       previous=form(repo="a/b", python="3.14"))
+    assert not runs and not writes and len(queue) == 1
+
+
+def test_edit_compares_to_the_answer_even_if_an_intervening_edit_never_ran(tmp_path, monkeypatch):
+    body = form(repo="a/b", python="3.14", blocked="typo")
+    runs, _, queue = edit_request(tmp_path, monkeypatch, body, previous=form(repo="a/b", python="3.14"))
+    assert runs == [cr.plan(cr.parse_form(body))] and len(queue) == 1
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+def test_edit_of_an_old_request_counts_for_a_day_and_weekly_checks_never_extend_it(tmp_path, monkeypatch, oversized):
+    if oversized:
+        monkeypatch.setattr(cr, "MAX_STATE", 10)
+    before = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=1)
+    old = dict(bot_answer(11, form(repo="a/b")), created_at=cr._iso(before - dt.timedelta(days=2)))
+    _, [(_, _, data)], queue = edit_request(tmp_path, monkeypatch, form(repo="a/b", python="3.14"), saved=old)
+    assert bool(queue) == (not oversized)
+    if not oversized:
+        [updated] = run_once(tmp_path, monkeypatch, TABLE, queue[0]["state"])
+        assert cr.decode_state(updated["comment"])["edited"] == queue[0]["state"]["edited"]
+    path = f"repos/{cr.REPO}/issues"
+    old.update(data)
+    fake_api(monkeypatch, {path: [{"number": 1}], f"{path}/1/comments": [old]}, [])
+    assert cr.answered_since("someone", before, "x") == 1
+    assert cr.answered_since("someone", dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1), "x") == 0
+
+
+def test_edit_to_blocked_migrates_an_old_answer_without_running_wheelgap(tmp_path, monkeypatch):
+    old = bot_answer(11, form(repo="a/b"))
+    state = cr.decode_state(old["body"])
+    state["body"] = hashlib.sha256(form(repo="a/b").encode()).hexdigest()
+    old["body"] = cr.MARKER + "\n" + cr.ANSWERED + "\n" + cr.encode_state(state) + "\n\nold answer"
+    runs, writes, queue = edit_request(tmp_path, monkeypatch, form(repo="a/b", blocked="typo"), saved=old)
+    assert not runs and len(queue) == 1
+    [(method, _, data)] = writes
+    assert method == "PATCH" and data["body"].endswith("\n\nold answer")
+
+
+def test_edit_without_a_genuine_answer_gets_its_first_answer(tmp_path, monkeypatch):
+    forged = dict(bot_answer(11, form(repo="a/b")), user={"login": "someone"})
+    runs, writes, _ = edit_request(tmp_path, monkeypatch, form(repo="a/b"), previous=form(), saved=forged)
+    assert len(runs) == 1
+    [(method, path, data)] = writes
+    assert (method, path) == ("POST", f"repos/{cr.REPO}/issues/1/comments")
+    assert cr.ANSWERED in data["body"]
+
+
+def test_recheck_cannot_overwrite_an_edit_while_it_was_running(tmp_path, monkeypatch):
+    path = f"repos/{cr.REPO}/issues"
+    edited = form(repo="a/b", python="3.14")
+    routes = {f"{path}/1": {"state": "open", "labels": [{"name": cr.LABEL}], "body": edited},
+              f"{path}/comments/11": dict(bot_answer(11, edited), issue_url=f"https://api.github.com/{path}/1")}
+    calls = []
+    fake_api(monkeypatch, routes, calls)
+    out = tmp_path / "out.json"
+    out.write_text(json.dumps([{"issue": 1, "comment_id": 11, "comment": bot_answer(11, form(repo="a/b"))["body"],
+                                "note": cr.MARKER + "\n" + cr.UPDATE + "\nchanged"}]))
+    cr.recheck_post(str(out))
+    assert all(method == "GET" for method, _, _ in calls)
+
+
 def test_recheck_list_skips_edited_unanswered_and_forged(tmp_path, monkeypatch):
     a, b, c = form(repo="a/b"), form(repo="c/d"), form(repo="e/f")
     routes = {
-        f"repos/{cr.REPO}/issues": [{"number": 1, "body": a}, {"number": 2, "body": b + " edited"},
+        f"repos/{cr.REPO}/issues": [{"number": 1, "body": a}, {"number": 2, "body": form(repo="c/d", python="3.14")},
                                     {"number": 3, "body": c}, {"number": 4, "body": a, "pull_request": {}}],
         f"repos/{cr.REPO}/issues/1/comments": [bot_answer(11, a, "2026-12-07")],
         f"repos/{cr.REPO}/issues/2/comments": [bot_answer(22, b)],
